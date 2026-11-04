@@ -1,0 +1,20 @@
+# boilerdown settings (installed as /usr/local/boilerdown/config; edit with sudo,
+# then restart: sudo launchctl kickstart -k system/local.boilerdown)
+
+# Only pin gateways whose MAC is a router-redundancy virtual address
+# (Cisco HSRP/GLBP, VRRP). Those never change on failover, so pinning them is
+# safe. Set to 1 to pin any gateway, e.g. a home router.
+PIN_ANY=0
+
+# Also pin and watch the IPv6 router.
+IPV6=1
+
+# Consecutive unanswered probes (about 1 per second) that count as a silence.
+THRESHOLD=2
+
+# If the internet is unreachable this many seconds while the gateway is silent
+# and pinned, drop the pin and let macOS resolve normally.
+SAFETY_SECS=15
+
+# How long each probe waits for the router to answer.
+PROBE_MS=800
