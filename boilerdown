@@ -1,91 +1,141 @@
-#!/bin/zsh
+#!/bin/zsh -f
 # boilerdown — inspect and control the boilerdownd daemon.
 #   boilerdown [status]      pin state, silence stats (today/7 days/all time)
 #   boilerdown events [N]    last N recorded gateway silences (default 20)
 #   boilerdown log [N]       last N daemon log lines (default 30)
-#   boilerdown pause|resume  stop/start pinning (needs sudo)
-#   boilerdown uninstall     remove the daemon (needs sudo; keeps logs)
+#   sudo /usr/local/boilerdown/boilerdown pause|resume
+#   sudo /usr/local/boilerdown/boilerdown uninstall     (keeps logs)
 
 zmodload zsh/datetime
-PREFIX=${BOILERDOWN_PREFIX:-/usr/local/boilerdown}
-LOGDIR=${BOILERDOWN_LOGDIR:-/Library/Logs/boilerdown}
+export LC_ALL=C
+PREFIX=/usr/local/boilerdown LOGDIR=/Library/Logs/boilerdown
+if (( EUID == 0 )); then
+  export PATH=/usr/bin:/bin:/usr/sbin:/sbin
+else
+  PREFIX=${BOILERDOWN_PREFIX:-$PREFIX} LOGDIR=${BOILERDOWN_LOGDIR:-$LOGDIR}
+fi
 EVENTS=$LOGDIR/events.tsv
 PLIST=/Library/LaunchDaemons/local.boilerdown.plist
-
-need_root() { (( EUID == 0 )) || { print -u2 "boilerdown: '$1' needs sudo (sudo boilerdown $1)"; exit 1 } }
-
-show_events() {
-  [[ -s $EVENTS ]] || { print "  (none yet)"; return }
-  sort -n $EVENTS | tail -n $1 | awk -F'\t' '{ printf "  %s  %-4s %-15.15s %6.1fs  %-11s reach %s\n", $2, $3, $5, $6, $7, $8 }'
+CLI_PATH=${0:a}
+setopt PIPE_FAIL
+need_root() {
+  (( EUID == 0 )) || { print -u2 "use sudo /usr/local/boilerdown/boilerdown $1"; exit 1; }
+  if [[ $CLI_PATH != "$PREFIX/boilerdown" ]]; then
+    source "$PREFIX/service.zsh" || exit 1
+    trusted_path "${CLI_PATH:h}" || { print -u2 -r -- "use sudo $PREFIX/boilerdown $1"; exit 1; }
+  fi
 }
 
-# Silence table: today / last 7 days / all time, per family, plus real outages
-# (silences during which the internet was unreachable too).
+show_events() {
+  if [[ ( -d $LOGDIR && ! -x $LOGDIR ) || ( -e $EVENTS && ! -r $EVENTS ) ]]; then
+    print -u2 -r -- "boilerdown: event history is private in $LOGDIR"
+    return 1
+  fi
+  [[ -s $EVENTS ]] || { print '  (none yet)'; return; }
+  (( $1 )) || return 0
+  # Events close in sequence within each family. Retain only its last N rows,
+  # then merge the two streams by start time (one family can finish later).
+  awk -F'\t' -v n="$1" 'NF>=8 {f=$3; ring[f, count[f]++ % n]=$0}
+    END {for (i in ring) print ring[i]}' "$EVENTS" | sort -n | tail -n "$1" |
+    awk -F'\t' '{printf "  %s  %-4s %-15s %6.1fs  %-11s reach %s\n",$2,$3,$5,$6,$7,$8}'
+}
+
 show_stats() {
-  local today=$(strftime %Y-%m-%d $EPOCHSECONDS) wk=$(( EPOCHSECONDS - 7 * 86400 ))
-  local src=$EVENTS
-  [[ -r $src ]] || src=/dev/null
-  awk -F'\t' -v today=$today -v wk=$wk '
+  local today=$(strftime %Y-%m-%d $EPOCHSECONDS) wk=$(( EPOCHSECONDS - 7 * 86400 )) src=$EVENTS
+  [[ -e $src ]] || src=/dev/null
+  awk -F'\t' -v today="$today" -v wk="$wk" '
     function fd(x) {
       if (x >= 3600) return sprintf("%dh%02dm", int(x / 3600), int(x % 3600 / 60))
       if (x >= 60) return sprintf("%dm%02ds", int(x / 60), int(x % 60))
       return sprintf("%.1fs", x)
     }
-    function row(label, a, b, c) { printf "%-22s%10s%10s%10s\n", label, a, b, c }
-    NF >= 7 {
-      for (w = 1; w <= 3; w++) {
-        if (w == 1 && index($2, today) != 1) continue
-        if (w == 2 && $1 < wk) continue
-        n[$3, w]++; if ($6 > m[$3, w]) m[$3, w] = $6
-        if ($7 == "outage") o[w]++
+    function row(label, a, b, c) {printf "%-22s%10s%10s%10s\n", label,a,b,c}
+    NF>=7 {
+      for (w=1; w<=3; w++) {
+        if ((w==1 && index($2,today)!=1) || (w==2 && $1<wk)) continue
+        n[$3,w]++; if ($6+0 > m[$3,w]) m[$3,w]=$6+0
+        if ($7=="outage") outages[$3,w]++
       }
     }
     END {
-      row("router silences", "today", "7 days", "all time")
-      split("IPv4 IPv6", fam, " ")
-      for (i = 1; i <= 2; i++) {
-        f = fam[i]
-        row("  " f "  count", n[f, 1] + 0, n[f, 2] + 0, n[f, 3] + 0)
-        row("        longest", fd(m[f, 1]), fd(m[f, 2]), fd(m[f, 3]))
+      row("router silences","today","7 days","all time")
+      split("IPv4 IPv6",fam," ")
+      for (i=1; i<=2; i++) {
+        f=fam[i]
+        row("  " f "  count",n[f,1]+0,n[f,2]+0,n[f,3]+0)
+        row("        longest",fd(m[f,1]),fd(m[f,2]),fd(m[f,3]))
+        row("        outages",outages[f,1]+0,outages[f,2]+0,outages[f,3]+0)
       }
-      row("real outages", o[1] + 0, o[2] + 0, o[3] + 0)
-    }' $src
+    }' "$src" || return 1
+  # Merge overlapping family outages. Only outage rows enter the sort.
+  awk -F'\t' '$7=="outage"{print $1,$6,substr($2,1,10)}' "$src" | sort -n |
+    awk -v today="$today" -v wk="$wk" '{
+      for(w=1;w<=3;w++) {
+        if ((w==1 && $3!=today) || (w==2 && $1<wk)) continue
+        if (!(w in end) || $1>=end[w] && $1!=start[w]) {n[w]++; start[w]=$1}
+        if ($1+$2>end[w]) end[w]=$1+$2
+      }
+    } END {printf "%-22s%10d%10d%10d\n","outage episodes",n[1],n[2],n[3]}'
 }
 
 case ${1:-status} in
 status)
-  if [[ ! -r $LOGDIR/state ]]; then print "boilerdown: not running (no state file in $LOGDIR)"; exit 1; fi
+  [[ -r $LOGDIR/state ]] || { print -u2 "boilerdown: state unavailable in $LOGDIR"; exit 1; }
   typeset -A st
-  while IFS='=' read -r k v; do st[$k]=$v; done < $LOGDIR/state
+  while IFS='=' read -r k v; do
+    case $k in
+      updated|paused|maxage|cleanup[46]|silent[46]|silstart[46]) [[ $v == <0-> ]] || continue ;;
+      lifecycle|iface|gw[46]|probe[46]|pin[46]|refused[46]) ;;
+      *) continue ;;
+    esac
+    st[$k]=$v
+  done < "$LOGDIR/state"
   age=$(( EPOCHSECONDS - ${st[updated]:-0} ))
-  if (( age > 10 )); then run="NOT RUNNING (state is ${age}s old)"
-  elif (( st[paused] )); then run="paused"
-  else run="running"; fi
-  print "boilerdown: $run"
-  print "network:    ${st[iface]:-none}${st[gw4]:+, gateway ${st[gw4]}}"
+  if [[ $st[lifecycle] == stopped ]]; then run=stopped
+  elif (( age > ${st[maxage]:-10} )); then run="NOT RUNNING (state is ${age}s old)"
+  elif (( st[paused] )); then run=paused
+  else run=running; fi
+  print -r -- "boilerdown: $run"
+  print -r -- "network:    ${st[iface]:-none}${st[gw4]:+, gateway $st[gw4]}"
   for f in 4 6; do
-    gw=${st[gw$f]}
-    [[ -n $gw ]] || { [[ $f == 6 ]] && print "IPv6:       no IPv6 router"; continue }
-    if [[ -n ${st[pin$f]} ]]; then p="pinned to ${st[pin$f]}"
-    elif [[ -n ${st[refused$f]} ]]; then p="not pinned (${st[refused$f]} is not a virtual-router MAC)"
+    if (( st[cleanup$f] )); then print "IPv$f:       pin removal pending"; continue; fi
+    obs=$st[probe$f]
+    if [[ -z $obs ]] && (( st[silent$f] )); then obs=silent; fi
+    if [[ $obs == disabled ]]; then print "IPv$f:       disabled"; continue; fi
+    [[ -n $st[gw$f] ]] || { [[ $f == 6 ]] && print 'IPv6:       no IPv6 router'; continue; }
+    if [[ -n $st[pin$f] ]]; then p="pinned to $st[pin$f]"
+    elif [[ -n $st[refused$f] ]]; then p="not pinned ($st[refused$f] is not a virtual-router MAC)"
     else p="not pinned"; fi
-    if (( ${st[silent$f]:-0} > 0 )); then r="router SILENT for $(( EPOCHSECONDS - st[silstart$f] ))s"
-    else r="router answering"; fi
-    print "IPv$f:       $p — $r"
+    case $obs in
+      answering) r="router answering" ;;
+      silent) r="router SILENT for $(( EPOCHSECONDS - st[silstart$f] ))s" ;;
+      unanswered) r="last probe unanswered" ;;
+      paused) r="probing paused" ;;
+      error) r="probe error" ;;
+      *) r="no current probe result" ;;
+    esac
+    print -r -- "IPv$f:       $p — $r"
   done
   print
-  show_stats
-  ;;
-events) show_events ${2:-20} ;;
-log) tail -n ${2:-30} $LOGDIR/daemon.log ;;
-pause) need_root pause; touch $PREFIX/paused; print "paused (pins removed within ~1s)" ;;
-resume) need_root resume; rm -f $PREFIX/paused; print "resumed" ;;
+  show_stats ;;
+events|log)
+  count=${2:-20}
+  [[ $1 == log ]] && count=${2:-30}
+  [[ $count == <0-> ]] || { print -u2 'count must be a nonnegative integer'; exit 1; }
+  if [[ $1 == events ]]; then show_events "$count"; else tail -n "$count" "$LOGDIR/daemon.log"; fi ;;
+pause) need_root pause; touch "$PREFIX/paused" && print 'pause requested; pins are released on the next pass' ;;
+resume) need_root resume; rm -f "$PREFIX/paused" && print 'resumed' ;;
 uninstall)
   need_root uninstall
-  launchctl bootout system/local.boilerdown 2>/dev/null   # daemon unpins on SIGTERM
-  rm -f $PLIST /usr/local/bin/boilerdown
-  rm -rf $PREFIX
-  print "uninstalled; logs kept in $LOGDIR"
-  ;;
-*) sed -n '2,8s/^# \{0,1\}//p' $0; exit 1 ;;
+  source "$PREFIX/service.zsh" || exit 1
+  trusted_path "$PREFIX" && lock_installation && stop_service local.boilerdown || exit 1
+  "$PREFIX/boilerdownd" --cleanup || { print -u2 'pin cleanup is pending; installation retained'; exit 1; }
+  rm -f "$PLIST" || exit 1
+  if [[ -L /usr/local/bin/boilerdown && $(readlink /usr/local/bin/boilerdown) == "$PREFIX/boilerdown" ]]; then
+    rm -f /usr/local/bin/boilerdown || exit 1
+  fi
+  for name in gwprobe boilerdownd boilerdown service.zsh config paused; do rm -f "$PREFIX/$name" || exit 1; done
+  if ! rmdir "$PREFIX"; then print -u2 -r -- "additional files kept in $PREFIX"; fi
+  print -r -- "uninstalled; logs kept in $LOGDIR" ;;
+*) sed -n '2,7s/^# \{0,1\}//p' "$0"; exit 1 ;;
 esac

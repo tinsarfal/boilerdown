@@ -1,328 +1,531 @@
-#!/bin/zsh
-# boilerdownd — root daemon (run by launchd as local.boilerdown).
-#
-# Every second: find the current network's gateway, ask it directly (gwprobe)
-# whether it answers ARP / IPv6 neighbor discovery, and pin its MAC into the
-# kernel's neighbor cache so the kernel never has to re-resolve it. When the
-# gateway goes silent, check whether the internet is still reachable through
-# the pin and record the episode in events.tsv.
-#
-# Event outcomes:
-#   rode-out     pinned, and every reachability check during the silence passed
-#                (a router silence, NOT necessarily a blackout you'd have had)
-#   partial      pinned, some checks passed
-#   outage       pinned, no checks passed (the network was down anyway)
-#   unprotected  not pinned at the time (paused, or MAC not eligible)
-
+#!/bin/zsh -f
+# Watch each physical gateway and maintain the permanent neighbor entries we own.
 zmodload zsh/datetime
+unsetopt BG_NICE
+export LC_ALL=C
 
-PREFIX=${BOILERDOWN_PREFIX:-/usr/local/boilerdown}
-LOGDIR=${BOILERDOWN_LOGDIR:-/Library/Logs/boilerdown}
-PROBE=${BOILERDOWN_PROBE:-$PREFIX/gwprobe}
-TICK=${BOILERDOWN_TICK:-1}
-MAXTICKS=${BOILERDOWN_MAXTICKS:-0}   # tests only: exit after this many ticks
+if (( EUID == 0 )); then
+  export PATH=/usr/bin:/bin:/usr/sbin:/sbin
+  PREFIX=/usr/local/boilerdown LOGDIR=/Library/Logs/boilerdown
+  PROBE=$PREFIX/gwprobe TICK=1 MAXTICKS=0
+else
+  PREFIX=${BOILERDOWN_PREFIX:-/usr/local/boilerdown}
+  LOGDIR=${BOILERDOWN_LOGDIR:-/Library/Logs/boilerdown}
+  PROBE=${BOILERDOWN_PROBE:-$PREFIX/gwprobe}
+  TICK=${BOILERDOWN_TICK:-1} MAXTICKS=${BOILERDOWN_MAXTICKS:-0}
+fi
+PIN_ANY=0 IPV6=1 THRESHOLD=2 SAFETY_SECS=15 PROBE_MS=800 PRIVATE_HISTORY=0
+config_file=$PREFIX/config
+if [[ ${1:-} == --check-config ]]; then
+  config_file=${2:?missing config path}
+  [[ -f $config_file && -r $config_file ]] || exit 1
+fi
+if [[ -e $config_file && ${1:-} != --cleanup ]]; then
+  if (( EUID == 0 )); then
+    source "${0:A:h}/service.zsh" || exit 1
+    trusted_path "$config_file" || exit 1
+  fi
+  source "$config_file" || exit 1
+fi
+setopt EXTENDED_GLOB
+if [[ $PIN_ANY != [01] || $IPV6 != [01] || $PRIVATE_HISTORY != [01] ||
+      $THRESHOLD != <1-> || $SAFETY_SECS != (<->(|.<->)|.<->) ||
+      $PROBE_MS != (<->(|.<->)|.<->) ]] || (( PROBE_MS <= 0 )); then
+  print -u2 'boilerdownd: invalid setting in config'
+  exit 1
+fi
+[[ ${1:-} != --check-config ]] || exit 0
 
-# Defaults; $PREFIX/config may override.
-PIN_ANY=0        # 1 = pin any gateway MAC, not only virtual-router MACs (HSRP/VRRP/GLBP)
-IPV6=1           # also pin and watch the IPv6 router
-THRESHOLD=2      # consecutive unanswered probes (≈ seconds) that count as a silence
-SAFETY_SECS=15   # drop a pin if the internet stays unreachable this long while pinned
-PROBE_MS=800
-[[ -r $PREFIX/config ]] && source $PREFIX/config
+STATE=$LOGDIR/state EVENTS=$LOGDIR/events.tsv KNOWN_FILE=$LOGDIR/known
+typeset -A S KNOWN iface gateway subnet attachment memory_id probe_pid reach_pid
+typeset -g PAUSED=0 TICKN=0 LIFE=running IF= MYIP= WORK= known_dirty=0
 
-EVENTS=$LOGDIR/events.tsv
-STATE=$LOGDIR/state
-PROBE_ERR=$LOGDIR/.probe.err
-KNOWN_FILE=$LOGDIR/known   # "<iface>|<subnet>|<gateway> <mac>" lines: last MAC each gateway answered with
-
-typeset -A S        # per-family state, keys "<4|6>,<field>"
-typeset -A KNOWN    # "<iface>|<subnet>|<gateway>" -> MAC
-typeset -g IF= GW4= GW6= MYIP= NET= CUR_KEY= PAUSED=0 TICKN=0 LAST_PROBE_ERR=0
-
-log() { print -r -- "$(strftime '%Y-%m-%d %H:%M:%S' $EPOCHSECONDS) $*" >> $LOGDIR/daemon.log }
-
-quiet() { "$@" >/dev/null 2>&1 }
-
+log() { print -r -- "$(strftime '%Y-%m-%d %H:%M:%S' $EPOCHSECONDS) $*" >> "$LOGDIR/daemon.log" }
 normmac() {
-  local -a p=(${(s.:.)1})
-  (( $#p == 6 )) || return 1
-  printf '%02x:%02x:%02x:%02x:%02x:%02x' 0x$p[1] 0x$p[2] 0x$p[3] 0x$p[4] 0x$p[5] 0x$p[6]
+  local -a parts=(${(s.:.)1})
+  local octet
+  (( $#parts == 6 )) || return 1
+  for octet in $parts; do
+    [[ $octet == [[:xdigit:]] || $octet == [[:xdigit:]][[:xdigit:]] ]] || return 1
+  done
+  (( (16#$parts[1] & 1) == 0 )) || return 1
+  local mac=$(printf '%02x:%02x:%02x:%02x:%02x:%02x' 0x$parts[1] 0x$parts[2] 0x$parts[3] 0x$parts[4] 0x$parts[5] 0x$parts[6])
+  [[ $mac != 00:00:00:00:00:00 ]] && print -r -- "$mac"
 }
-
-# MACs that first-hop redundancy protocols keep stable across router failover.
-virtual_mac() {
+glbp() { [[ $1 == 00:07:b4:0[0-3]:[[:xdigit:]][[:xdigit:]]:0[1-4] ]] }
+eligible() {
+  (( PIN_ANY )) && return 0
   case $1 in
-    00:00:0c:07:ac:*|00:00:0c:9f:f[0-9a-f]:*) return 0 ;;  # Cisco HSRP v1/v2
-    00:05:73:a0:0[0-9a-f]:*) return 0 ;;                  # Cisco HSRP for IPv6
-    00:00:5e:00:0[12]:*) return 0 ;;                      # VRRP v4/v6
-    00:07:b4:*) return 0 ;;                               # Cisco GLBP
+    00:00:0c:07:ac:*|00:00:0c:9f:f[0-9a-f]:*|00:05:73:a0:0[0-9a-f]:*|00:00:5e:00:0[12]:*) return 0 ;;
+    *) glbp "$1" ;;
   esac
-  return 1
 }
-
-netaddr() {  # netaddr <ip> <mask> -> "a.b.c.d/bits"
+netaddr() {
   local -a a=(${(s:.:)1}) m=(${(s:.:)2}) n
   local i o bits=0
   (( $#a == 4 && $#m == 4 )) || { print -r -- "$1/32"; return }
   for i in 1 2 3 4; do
+    [[ $a[i] == <0-255> && $m[i] == <0-255> ]] || return 1
     n+=($(( a[i] & m[i] )))
-    o=${m[i]}
+    o=$m[i]
     while (( o )); do (( bits += o & 1, o >>= 1 )); done
   done
   print -r -- "${(j:.:)n}/$bits"
 }
+route_info() {
+  route -n get "$@" 2>/dev/null | awk '$1=="interface:" {i=$2} $1=="gateway:" {g=$2} END {if(i && g) print i,g}'
+}
+scope6() {
+  [[ $1 == fe80:* && ( $1 != *%* || $1 == *%$2 ) ]] || return 1
+  print -r -- "${1%%%*}%$2"
+}
 
-# Sets IF, GW4, MYIP, NET, GW6 for the physical interface carrying traffic.
 discover() {
-  IF= GW4= MYIP= NET= GW6=
-  local ifc gw i
-  route -n get default 2>/dev/null | awk '/interface:/{i=$2} /gateway:/{g=$2} END{print i, g}' | read ifc gw
-  if [[ $ifc != en* || $gw != <->.<->.<->.<-> ]]; then
-    # A VPN owns the default route; fall back to the first Ethernet/Wi-Fi with a DHCP router.
-    ifc= gw=
-    for i in ${(z)"$(ifconfig -l)"}; do
-      [[ $i == en* ]] || continue
-      gw=$(ipconfig getoption $i router 2>/dev/null)
-      [[ -n $gw ]] && { ifc=$i; break }
+  local if4 gw4 if6 gw6 i gw ip routers mac connection networkid lease
+  local -a candidates
+  iface=() gateway=() subnet=() attachment=() memory_id=() MYIP=
+  route_info default | read -r if4 gw4
+  if [[ $if4 != en<-> || $gw4 != <->.<->.<->.<-> ]]; then
+    if4= gw4=
+    for i in ${=:-$(ifconfig -l 2>/dev/null)}; do
+      [[ $i == en<-> ]] || continue
+      gw=$(ipconfig getoption "$i" router 2>/dev/null)
+      [[ $gw == <->.<->.<->.<-> ]] || continue
+      ip=$(ipconfig getifaddr "$i" 2>/dev/null)
+      [[ -n $ip ]] && candidates+=("$i $gw")
     done
+    # With multiple physical uplinks a tunnel default doesn't identify its transport.
+    if (( $#candidates == 1 )); then read -r if4 gw4 <<< "$candidates[1]"; fi
   fi
-  [[ -n $ifc && -n $gw ]] || return 1
-  MYIP=$(ipconfig getifaddr $ifc 2>/dev/null)
-  [[ -n $MYIP ]] || return 1
-  IF=$ifc GW4=$gw
-  NET=$(netaddr $MYIP "$(ipconfig getoption $ifc subnet_mask 2>/dev/null)")
-  GW6=$(ndp -rn 2>/dev/null | awk -v i="if=$IF," '$2 == i && $1 ~ /^fe80:/ {print $1; exit}')
-  return 0
-}
-
-pin() {  # pin <fam> <gw> <mac>
-  if [[ $1 == 4 ]]; then
-    arp -S $2 $3 ifscope $IF >/dev/null 2>>$LOGDIR/daemon.log
-  else
-    quiet ndp -n -d $2
-    ndp -s $2 $3 >/dev/null 2>>$LOGDIR/daemon.log
+  if [[ -n $if4 ]]; then
+    MYIP=$(ipconfig getifaddr "$if4" 2>/dev/null)
+    if [[ -n $MYIP ]]; then
+      iface[4]=$if4 gateway[4]=$gw4
+      subnet[4]=$(netaddr "$MYIP" "$(ipconfig getoption "$if4" subnet_mask 2>/dev/null)")
+    fi
   fi
+  if (( IPV6 )); then
+    route_info -inet6 default | read -r if6 gw6
+    if [[ $if6 != en<-> || $gw6 != fe80:* ]]; then
+      routers=$(ndp -rn 2>/dev/null)
+      # Prefer an installed router on the selected link. Without a v4 link,
+      # only use a router list that resolves to a single physical interface.
+      print -r -- "$routers" | awk -v prefer="$iface[4]" '
+        $1 ~ /^fe80:/ && $2 ~ /^if=en[0-9]+,$/ {
+          i=substr($2,4,length($2)-4)
+          if (!(i in router)) {count++; only=i}
+          router[i]=$1; choices[i]++
+          if ($3 ~ /^flags=[A-Z]*T/) {installed[i]=$1; active[i]++}
+        }
+        END {
+          i=(prefer in router ? prefer : (count==1 ? only : ""))
+          if (active[i]==1) print i,installed[i]; else if (choices[i]==1) print i,router[i]
+        }' | read -r if6 gw6
+    fi
+    if [[ $if6 == en<-> ]] && gw=$(scope6 "$gw6" "$if6"); then
+      iface[6]=$if6 gateway[6]=$gw subnet[6]=ipv6
+      [[ $if6 == $iface[4] ]] && subnet[6]=$subnet[4]
+    fi
+  fi
+  IF=${iface[4]:-$iface[6]}
+  for i in ${(u)iface}; do
+    ipconfig getsummary "$i" 2>/dev/null | awk '
+      $1=="BSSID" && $2==":" {mac=$3}
+      $1=="NetworkID" && $2==":" && NF==3 {id=$3}
+      $1=="ConnectionID" && $2==":" && $3~/^[0-9]+$/ {connection=$3}
+      $1=="LeaseStartTime" && $2==":" && $3~/^[0-9]/ {lease=$3 " " $4}
+      END {printf "%s|%s|%s|%s\n",mac,id,connection,lease}' | IFS='|' read -r mac networkid connection lease
+    mac=$(normmac "$mac")
+    if [[ -n $mac && $mac != 02:00:00:00:00:00 ]]; then
+      memory_id[$i]="ap-$mac"
+    elif [[ $networkid =~ '^[[:xdigit:]]{8}(-[[:xdigit:]]{4}){3}-[[:xdigit:]]{12}$' ]]; then
+      memory_id[$i]="network-$networkid"
+    fi
+    # A lease change identifies a new session even on wired links. A lease
+    # alone never authorizes loading a MAC from persistent memory.
+    if [[ -z $connection && -z $memory_id[$i] ]]; then connection=$lease; fi
+    attachment[$i]="$memory_id[$i]|$connection"
+  done
 }
 
-unpin() {  # unpin <fam>: remove the pin, if any
-  local f=$1
-  [[ -n ${S[$f,pin]} ]] || return 0
-  if [[ $f == 4 ]]; then quiet arp -n -d ${S[$f,gw]} ifscope ${S[$f,if]}
-  else quiet ndp -n -d ${S[$f,gw]}; fi
-  log "unpinned IPv$f gateway ${S[$f,gw]}"
-  S[$f,pin]=
-}
-
-is_pinned() {  # is the kernel entry still the permanent one from pin()?
-  local f=$1 line mac
+# Successful table reads distinguish absent/dynamic entries from command errors.
+# IPv4 entries without ifscope belong to other users of the routing table.
+neighbor() {  # family interface gateway -> absent | dynamic | static MAC | external MAC
+  local f=$1 ifc=$2 gw=$3 table row kind mac
   if [[ $f == 4 ]]; then
-    line=$(arp -n -i ${S[$f,if]} ${S[$f,gw]} 2>/dev/null)
-    mac=${${(s: :)line}[4]}
+    table=$(arp -an 2>/dev/null) || return 1
+    row=$(print -r -- "$table" | awk -v ip="($gw)" -v i="$ifc" '
+      $2==ip && $5=="on" && $6==i {
+        if ($0 ~ / permanent( |$)/) {
+          if ($0 ~ / ifscope( |$)/) owned="static " $4; else other="external " $4
+        } else if ($0 ~ / ifscope( |$)/) dynamic=1
+      }
+      END {print (owned ? owned : (other ? other : (dynamic ? "dynamic" : "absent")))}')
   else
-    line=$(ndp -an 2>/dev/null | awk -v a=${S[$f,gw]} '$1 == a')
-    mac=${${(s: :)line}[2]}
+    table=$(ndp -an 2>/dev/null) || return 1
+    row=$(print -r -- "$table" | awk -v ip="$gw" -v i="$ifc" '
+      $1==ip && $3==i {row=($4=="permanent" ? "static " $2 : "dynamic"); exit}
+      END {print (row ? row : "absent")}')
   fi
-  [[ $line == *permanent* && $(normmac $mac) == ${S[$f,pin]} ]]
+  read -r kind mac <<< "$row"
+  if [[ $kind == static || $kind == external ]]; then
+    mac=$(normmac "$mac") || return 1
+    print -r -- "$kind $mac"
+  else
+    print -r -- "$kind"
+  fi
+}
+remove_entry() {
+  if [[ $1 == 4 ]]; then arp -n -d "$3" ifscope "$2"
+  else ndp -n -d "$3"; fi >/dev/null 2>>"$LOGDIR/daemon.log"
+}
+valid_tuple() {
+  [[ $2 == en<-> ]] && normmac "$4" >/dev/null || return 1
+  if [[ $1 == 4 ]]; then [[ $3 == <0-255>.<0-255>.<0-255>.<0-255> ]]
+  else [[ $3 == fe80:[0-9a-fA-F:]#%$2 ]]; fi
+}
+release_owned() {
+  local f=$1 file=$LOGDIR/owned$1 ifc gw mac entry
+  [[ -e $file ]] || return 0
+  read -r ifc gw mac < "$file" && valid_tuple "$f" "$ifc" "$gw" "$mac" || return 1
+  entry=$(neighbor "$f" "$ifc" "$gw") || return 1
+  if [[ $entry == "static $mac" ]]; then
+    remove_entry "$f" "$ifc" "$gw"
+    entry=$(neighbor "$f" "$ifc" "$gw") || return 1
+    [[ $entry != "static $mac" ]] || return 1
+    log "unpinned IPv$f gateway $gw"
+  fi
+  rm -f "$file"
 }
 
-remember() {  # remember <gw> <mac>: persist the MAC a gateway answered with
-  local key="$IF|$NET|$1" k
-  [[ ${KNOWN[$key]} == $2 ]] && return
+# The intent file is durable before the add. 'pin' only contains a MAC observed
+# in the kernel. An existing permanent mapping is never acquired as our own.
+ensure_pin() {  # family desired-MAC reason
+  local f=$1 mac=$2 reason=$3 ifc=${S[$1,if]} gw=${S[$1,gw]} last=${S[$1,pin]}
+  local file=$LOGDIR/owned$f tuple="$ifc $gw $mac" entry
+  S[$f,pin]=
+  if [[ -f $file && $(<"$file") != "$tuple" ]]; then
+    release_owned "$f" || { S[$f,cleanup]=1; return 1 }
+  fi
+  entry=$(neighbor "$f" "$ifc" "$gw") || return 1
+  if [[ $entry == "static $mac" || $entry == "external $mac" ]]; then
+    S[$f,pin]=$mac
+    return 0
+  fi
+  if [[ $entry == static* || $entry == external* ]]; then
+    [[ ! -e $file ]] || rm -f "$file"
+    return 1
+  fi
+  # When attachment identity is unavailable, only a fresh response can
+  # authorize re-installation after the kernel has discarded the old mapping.
+  if [[ ${S[$f,observation]} == silent && $attachment[$ifc] == '|' ]]; then return 1; fi
+  if [[ -n $last && $last == $mac ]]; then
+    log "IPv$f pin for $gw was removed by the system; re-pinning"
+  fi
+  if [[ ! -f $file ]]; then
+    print -r -- "$tuple" > "$WORK/owned$f" && mv -f "$WORK/owned$f" "$file" || return 1
+  fi
+  [[ $entry != dynamic ]] || remove_entry "$f" "$ifc" "$gw"
+  if [[ $f == 4 ]]; then arp -s "$gw" "$mac" ifscope "$ifc"
+  else ndp -s "$gw" "$mac"; fi >/dev/null 2>>"$LOGDIR/daemon.log"
+  entry=$(neighbor "$f" "$ifc" "$gw") || return 1
+  [[ $entry == "static $mac" ]] || return 1
+  S[$f,pin]=$mac
+  log "pinned IPv$f gateway $gw -> $mac on $ifc$reason"
+}
+save_known() {
+  local k
+  { for k in ${(k)KNOWN}; do print -r -- "$k $KNOWN[$k]"; done } > "$WORK/known" &&
+    mv -f "$WORK/known" "$KNOWN_FILE"
+}
+remember() {
+  local key=${S[$1,cache]}
+  [[ -n $key && $KNOWN[$key] != $2 ]] || return 0
   KNOWN[$key]=$2
-  for k in ${(k)KNOWN}; do print -r -- "$k ${KNOWN[$k]}"; done > $KNOWN_FILE.tmp && mv -f $KNOWN_FILE.tmp $KNOWN_FILE
+  known_dirty=1
+}
+forget() {
+  local key=${S[$1,cache]}
+  [[ -n $key && -n $KNOWN[$key] ]] || return 0
+  unset "KNOWN[$key]"
+  known_dirty=1
+  if save_known; then known_dirty=0; fi
 }
 
-reset_family() {  # forget everything about one family (unpinning first)
-  unpin $1
-  S[$1,pin]= S[$1,gw]= S[$1,if]= S[$1,refused]= S[$1,nomemory]=0
-  S[$1,silent]=0 S[$1,sil_start]=0 S[$1,sil_pinned]=0 S[$1,rok]=0 S[$1,rtot]=0 S[$1,unreach]=0
+reach() {  # 0 reachable, 1 both failed on this gateway, 2 routing inconclusive
+  local f=$1 ifc=${S[$1,if]} gw=${S[$1,gw]} dst via hop pid ok=1 uncertain=0
+  local -a targets args jobs
+  if [[ $f == 4 ]]; then targets=(1.1.1.1 8.8.8.8)
+  else targets=(2606:4700:4700::1111 2001:4860:4860::8888); args=(-inet6); fi
+  for dst in $targets; do
+    via= hop=
+    route_info "$args[@]" "$dst" | read -r via hop
+    [[ $via == "$ifc" && ${hop%%%*} == "${gw%%%*}" ]] || continue
+    nc -$f -b "$ifc" -z -G 1 -w 1 "$dst" 443 >/dev/null 2>&1 &
+    jobs+=("$!")
+  done
+  for pid in $jobs; do
+    if wait "$pid"; then ok=0
+    elif (( $? != 1 )); then uncertain=1; fi
+  done
+  (( ok )) || return 0
+  (( $#jobs == $#targets && ! uncertain )) || return 2
+  return 1
 }
 
-reach() {  # is TCP/443 open on either of two big anycast hosts over this family?
-  local -a t
-  if [[ $1 == 4 ]]; then t=(1.1.1.1 8.8.8.8); else t=(2606:4700:4700::1111 2001:4860:4860::8888); fi
-  nc -$1 -z -G 1 -w 1 $t[1] 443 >/dev/null 2>&1 & local a=$!
-  nc -$1 -z -G 1 -w 1 $t[2] 443 >/dev/null 2>&1 & local b=$!
-  local ra rb
-  wait $a; ra=$?
-  wait $b; rb=$?
-  (( ra == 0 || rb == 0 ))
-}
-
-close_event() {  # close_event <fam> <gw> <end time>
-  local f=$1 gw=$2 n=${S[$1,silent]} start=${S[$1,sil_start]} outcome
+close_event() {
+  local f=$1 end=$2 n=${S[$1,silent]:-0} start=${S[$1,start]:-0} outcome
   if (( n >= THRESHOLD )); then
-    if (( ! S[$f,sil_pinned] )); then outcome=unprotected
-    elif (( S[$f,rok] == S[$f,rtot] )); then outcome=rode-out
-    elif (( S[$f,rok] == 0 )); then outcome=outage
+    if (( ! S[$f,covered] )); then outcome=unprotected
+    elif (( S[$f,rtot] < n )); then outcome=unknown
+    elif (( ! S[$f,rok] )); then outcome=outage
+    elif (( S[$f,rok] == n && S[$f,covered] == n )); then outcome=rode-out
     else outcome=partial; fi
-    printf '%s\t%s\tIPv%s\t%s\t%s\t%.1f\t%s\t%s/%s\n' ${start%.*} \
-      "$(strftime '%Y-%m-%d %H:%M:%S' ${start%.*})" $f $IF $gw $(( $3 - start )) \
-      $outcome ${S[$f,rok]} ${S[$f,rtot]} >> $EVENTS
+    printf '%s\t%s\tIPv%s\t%s\t%s\t%.1f\t%s\t%s/%s\n' "${start%.*}" \
+      "$(strftime '%Y-%m-%d %H:%M:%S' ${start%.*})" "$f" "${S[$f,if]}" "${S[$f,gw]}" \
+      $(( end - start )) "$outcome" "${S[$f,rok]}" "${S[$f,rtot]}" >> "$EVENTS"
   fi
-  S[$f,silent]=0 S[$f,rok]=0 S[$f,rtot]=0 S[$f,unreach]=0
+  S[$f,silent]=0 S[$f,start]=0 S[$f,covered]=0 S[$f,rtot]=0 S[$f,rok]=0
+}
+release_family() {
+  local f=$1
+  S[$f,pin]= S[$f,want]=
+  if release_owned "$f"; then S[$f,cleanup]=0
+  else
+    (( S[$f,cleanup] )) || log "IPv$f pin cleanup pending; will retry"
+    S[$f,cleanup]=1
+  fi
+}
+reset_family() {
+  local f=$1
+  close_event "$f" "$EPOCHREALTIME"
+  release_family "$f"
+  S[$f,refused]= S[$f,next]=0 S[$f,lastseen]=0 S[$f,unreach]=0 S[$f,observation]=waiting
 }
 
-tick() {  # tick <fam> <gw>
-  local f=$1 gw=$2 mac rc t0=$EPOCHREALTIME
-  # Gateway that won't be pinned (e.g. a home router): just re-check its MAC every 30 s.
-  [[ -n ${S[$f,refused]} ]] && (( TICKN % 30 )) && return
-  if [[ $f == 4 ]]; then mac=$($PROBE arp $IF $gw $PROBE_MS 2>$PROBE_ERR)
-  else mac=$($PROBE ns $IF $gw $PROBE_MS 2>$PROBE_ERR); fi
-  rc=$?
-
-  if (( rc == 0 )); then
-    mac=$(normmac $mac) || return
-    (( S[$f,silent] > 0 )) && close_event $f $gw $EPOCHREALTIME
-    S[$f,nomemory]=0
-    if [[ -z ${S[$f,pin]} ]]; then
-      if (( PIN_ANY )) || virtual_mac $mac; then
-        S[$f,gw]=$gw S[$f,if]=$IF
-        if pin $f $gw $mac; then
-          S[$f,pin]=$mac
-          remember $gw $mac
-          log "pinned IPv$f gateway $gw -> $mac on $IF"
-        fi
-      elif [[ ${S[$f,refused]} != $mac ]]; then
-        S[$f,refused]=$mac
-        log "not pinning IPv$f gateway $gw ($mac): not a virtual-router MAC (PIN_ANY=1 overrides)"
-      fi
-    elif [[ $mac != ${S[$f,pin]} ]]; then
-      log "IPv$f gateway $gw now answers as $mac (pinned ${S[$f,pin]}); re-pinning"
-      pin $f $gw $mac && { S[$f,pin]=$mac; remember $gw $mac }
-    elif (( TICKN % 5 == 0 )) && ! is_pinned $f; then
-      log "IPv$f pin for $gw was removed by the system; re-pinning"
-      pin $f $gw $mac
+answer() {
+  local f=$1 mac=$2 old=${S[$1,want]} gw=${S[$1,gw]}
+  close_event "$f" "$EPOCHREALTIME"
+  S[$f,observation]=answering S[$f,unreach]=0
+  if ! eligible "$mac"; then
+    if [[ ${S[$f,refused]} != "$mac" ]]; then
+      log "not pinning IPv$f gateway $gw ($mac): not a virtual-router MAC (PIN_ANY=1 overrides)"
     fi
-
-  elif (( rc == 1 )) && [[ -z ${S[$f,refused]} ]]; then
-    if (( S[$f,silent] == 0 )); then
-      S[$f,sil_start]=$t0
-      S[$f,sil_pinned]=$(( ${#S[$f,pin]} > 0 ))
+    forget "$f"
+    release_family "$f"
+    S[$f,refused]=$mac S[$f,next]=$(( EPOCHREALTIME + 30 ))
+    return
+  fi
+  S[$f,refused]= S[$f,next]=0
+  if [[ -n $old && $old != $mac ]]; then
+    # GLBP can alternate among valid forwarders on every answer. Switch only
+    # when the current forwarder stops being advertised for a full interval.
+    if glbp "$old" && glbp "$mac" && [[ ${old%:*} == ${mac%:*} ]] &&
+        (( EPOCHREALTIME - S[$f,lastseen] < 10 )) && [[ -n ${S[$f,pin]} ]]; then
+      ensure_pin "$f" "$old" ""
+      return
     fi
-    (( S[$f,silent]++ ))
-    # Router not answering and nothing pinned: use the MAC it answered with last time.
-    local known=${KNOWN[$IF|$NET|$gw]}
-    if [[ -z ${S[$f,pin]} && -n $known ]] && (( ! S[$f,nomemory] )) && { (( PIN_ANY )) || virtual_mac $known }; then
-      S[$f,gw]=$gw S[$f,if]=$IF
-      if pin $f $gw $known; then
-        S[$f,pin]=$known
-        log "pinned IPv$f gateway $gw -> $known on $IF (remembered; router not answering yet)"
-      fi
+    log "IPv$f gateway $gw now answers as $mac (pinned $old); re-pinning"
+  fi
+  local cache=${S[$f,cache]}
+  if [[ -n $cache && -n $KNOWN[$cache] && $KNOWN[$cache] != "$mac" ]]; then forget "$f"; fi
+  S[$f,want]=$mac S[$f,lastseen]=$EPOCHREALTIME
+  if ensure_pin "$f" "$mac" ""; then remember "$f" "$mac"; fi
+}
+begin_miss() {
+  local f=$1 key=${S[$1,cache]} mac=${S[$1,want]} reason=
+  S[$f,observation]=silent
+  (( S[$f,silent] )) || S[$f,start]=${S[$f,probe_start]}
+  (( S[$f,silent]++ ))
+  if [[ -z $mac && -n $key ]]; then
+    mac=$KNOWN[$key]
+    reason=" (remembered; router not answering yet)"
+  fi
+  if [[ -n $mac ]] && eligible "$mac"; then
+    if ensure_pin "$f" "$mac" "$reason"; then
+      S[$f,want]=$mac
+      (( S[$f,covered]++ ))
     fi
-    if reach $f; then
-      (( S[$f,rok]++ ))
-      S[$f,unreach]=0
-    elif (( S[$f,unreach] == 0 )); then
-      S[$f,unreach]=$EPOCHREALTIME
-    fi
+  fi
+  reach "$f" & reach_pid[$f]="$!"
+}
+finish_reach() {
+  local f=$1 result=$2
+  if [[ ${S[$f,observation]} == silent ]] && (( result != 2 )); then
     (( S[$f,rtot]++ ))
-    if [[ -n ${S[$f,pin]} ]] && (( S[$f,unreach] > 0 && EPOCHREALTIME - S[$f,unreach] >= SAFETY_SECS )); then
-      log "IPv$f: gateway silent and internet unreachable for ${SAFETY_SECS}s; dropping pin as a precaution"
-      unpin $f
-      S[$f,unreach]=0
-      S[$f,nomemory]=1   # don't re-pin from memory until the router answers again
-    fi
-
-  elif (( rc == 2 && EPOCHSECONDS - LAST_PROBE_ERR >= 60 )); then
-    LAST_PROBE_ERR=$EPOCHSECONDS
-    log "probe error (IPv$f, rc=$rc): $(<$PROBE_ERR)"
+    if (( result == 0 )); then (( S[$f,rok]++ )); fi
+  fi
+  if (( result == 0 )); then
+    S[$f,unreach]=0
+  elif (( ! S[$f,unreach] )); then
+    S[$f,unreach]=${S[$f,probe_start]}
+  fi
+  if [[ -n ${S[$f,want]} ]] && (( S[$f,unreach] && EPOCHREALTIME - S[$f,unreach] >= SAFETY_SECS )); then
+    log "IPv$f: no verified reachability through ${S[$f,gw]} for ${SAFETY_SECS}s (probe ${S[$f,observation]}); dropping pin as a precaution"
+    forget "$f"
+    release_family "$f"
   fi
 }
 
 write_state() {
   local f
   {
-    print "updated=$EPOCHSECONDS"
-    print "pid=$$"
-    print "paused=$PAUSED"
-    print "iface=$IF"
-    print "gw4=$GW4"
-    print "gw6=$GW6"
+    print -r -- "updated=$EPOCHSECONDS"
+    print -r -- "pid=$$"
+    print -r -- "lifecycle=$LIFE"
+    print -r -- "paused=$PAUSED"
+    print -r -- "iface=$IF"
+    printf 'maxage=%.0f\n' $(( 11 + PROBE_MS / 1000.0 ))
     for f in 4 6; do
-      print "pin$f=${S[$f,pin]}"
-      print "pingw$f=${S[$f,gw]}"
-      print "pinif$f=${S[$f,if]}"
-      print "silent$f=${S[$f,silent]}"
-      print "silstart$f=${S[$f,sil_start]%.*}"
-      print "refused$f=${S[$f,refused]}"
+      print -r -- "gw$f=$gateway[$f]"
+      print -r -- "iface$f=$iface[$f]"
+      print -r -- "pin$f=${S[$f,pin]}"
+      print -r -- "pingw$f=${S[$f,gw]}"
+      print -r -- "pinif$f=${S[$f,if]}"
+      print -r -- "silent$f=${S[$f,silent]}"
+      print -r -- "silstart$f=${S[$f,start]%.*}"
+      print -r -- "refused$f=${S[$f,refused]}"
+      print -r -- "probe$f=${S[$f,observation]}"
+      print -r -- "cleanup$f=${S[$f,cleanup]}"
     done
-  } > $STATE.tmp && mv -f $STATE.tmp $STATE
+  } > "$WORK/state" && mv -f "$WORK/state" "$STATE"
 }
 
-# A previous run that died without cleanup may have left pins behind.
-cleanup_stale() {
-  [[ -r $STATE ]] || return
+# Adopt the previous format once, before overwriting it with a heartbeat.
+recover() {
   local -A old
-  local k v
-  while IFS='=' read -r k v; do old[$k]=$v; done < $STATE
-  if [[ -n ${old[pin4]} && -n ${old[pingw4]} ]]; then
-    quiet arp -n -d ${old[pingw4]} ifscope ${old[pinif4]}
-    log "removed stale IPv4 pin for ${old[pingw4]}"
+  local k v f file ifc gw mac
+  if [[ -r $STATE ]]; then
+    while IFS='=' read -r k v; do [[ -n $k ]] && old[$k]=$v; done < "$STATE"
   fi
-  if [[ -n ${old[pin6]} && -n ${old[pingw6]} ]]; then
-    quiet ndp -n -d ${old[pingw6]}
-    log "removed stale IPv6 pin for ${old[pingw6]}"
-  fi
+  for f in 4 6; do
+    file=$LOGDIR/owned$f
+    ifc=$old[pinif$f] gw=$old[pingw$f] mac=$old[pin$f]
+    if [[ -z $old[lifecycle] && ! -e $file && -n $mac ]] && valid_tuple "$f" "$ifc" "$gw" "$mac"; then
+      print -r -- "$ifc $gw $mac" > "$WORK/owned$f" && mv -f "$WORK/owned$f" "$file" || return 1
+    fi
+    if [[ -e $file ]]; then
+      if release_owned "$f"; then log "reconciled stale IPv$f pin"
+      else S[$f,cleanup]=1; log "stale IPv$f pin cleanup pending; will retry"; fi
+    fi
+  done
+  return 0
 }
-
 shutdown() {
-  reset_family 4
-  reset_family 6
-  GW4= GW6= IF=
-  write_state
+  trap '' TERM INT HUP
+  local f pid rc=${1:-0}
+  for pid in ${(v)probe_pid} ${(v)reach_pid}; do kill -TERM "$pid" 2>/dev/null; done
+  for pid in ${(v)probe_pid} ${(v)reach_pid}; do wait "$pid" 2>/dev/null; done
+  for f in 4 6; do reset_family "$f"; done
+  IF= iface=() gateway=() LIFE=stopped
+  if (( known_dirty )); then save_known || rc=1; fi
+  write_state || rc=1
   log "stopped"
-  exit 0
+  exit "$rc"
 }
 
-mkdir -p $LOGDIR
-chmod 755 $LOGDIR
-touch $EVENTS
-chmod 644 $EVENTS
-cleanup_stale
-if [[ -r $KNOWN_FILE ]]; then
-  while read -r k v; do [[ -n $k && -n $v ]] && KNOWN[$k]=$v; done < $KNOWN_FILE
+umask 022
+mkdir -p "$LOGDIR" || exit 1
+zmodload zsh/system || exit 1
+: >> "$LOGDIR/.daemon.lock" || exit 1
+zsystem flock -t 0 -f daemon_lock "$LOGDIR/.daemon.lock" || { print -u2 'boilerdownd: already running'; exit 1; }
+if [[ ${1:-} != --cleanup ]]; then
+  if (( PRIVATE_HISTORY )); then chmod 700 "$LOGDIR" || exit 1
+  else chmod 755 "$LOGDIR" || exit 1; fi
 fi
-reset_family 4
-reset_family 6
+touch "$EVENTS" || exit 1
+WORK=$(mktemp -d "$LOGDIR/.probes.XXXXXXXX") || exit 1
+trap 'rm -rf -- "$WORK"' EXIT
+recover || exit 1
+if [[ ${1:-} == --cleanup ]]; then
+  LIFE=stopped
+  write_state || exit 1
+  [[ ! -e $LOGDIR/owned4 && ! -e $LOGDIR/owned6 ]]
+  exit $?
+fi
+if [[ -r $KNOWN_FILE ]]; then
+  while read -r k v; do
+    [[ -n $k ]] && mac=$(normmac "$v") && KNOWN[$k]=$mac
+  done < "$KNOWN_FILE"
+fi
 trap shutdown TERM INT HUP
 log "started (pid $$)"
 
 while true; do
   (( TICKN++ ))
   t_start=$EPOCHREALTIME
-  if discover; then key="$IF|$GW4|$MYIP"; else key=; fi
-
-  if [[ $key != $CUR_KEY ]]; then
-    reset_family 4
-    reset_family 6
-    CUR_KEY=$key
-    log "network: ${key:-none}"
+  discover
+  if [[ -e $PREFIX/paused ]]; then paused_now=1; else paused_now=0; fi
+  if (( paused_now != PAUSED )); then
+    PAUSED=$paused_now
+    if (( PAUSED )); then log paused; else log resumed; fi
   fi
-
-  if [[ -e $PREFIX/paused ]]; then
-    if (( ! PAUSED )); then
-      reset_family 4
-      reset_family 6
-      PAUSED=1
-      log "paused"
+  network="$IF|$gateway[4]|$MYIP"
+  [[ -n $IF ]] || network=
+  if [[ $network != "${last_network:-}" ]]; then log "network: ${network:-none}"; fi
+  last_network=$network
+  probe_pid=() reach_pid=()
+  for f in 4 6; do
+    ifc=$iface[$f] gw=$gateway[$f]
+    key= identity= cache=
+    if [[ -n $ifc && -n $gw ]]; then
+      identity=$attachment[$ifc]
+      key="$ifc|$gw|$subnet[$f]|$identity"
+      [[ $f == 4 ]] && key+="|$MYIP"
+      [[ -n $memory_id[$ifc] ]] && cache="$ifc|$subnet[$f]|$gw|$memory_id[$ifc]"
     fi
-  else
-    if (( PAUSED )); then PAUSED=0; log "resumed"; fi
-    if [[ -n $key ]]; then
-      tick 4 $GW4
-      if (( IPV6 )); then
-        if [[ -n ${S[6,gw]} && $GW6 != ${S[6,gw]} ]]; then
-          log "IPv6 router changed (${S[6,gw]} -> ${GW6:-none})"
-          reset_family 6
-        fi
-        [[ -n $GW6 ]] && tick 6 $GW6
+    if [[ ${S[$f,key]} != "$key" || ( $PAUSED == 1 && ${S[$f,observation]} != paused ) ]]; then
+      reset_family "$f"
+    elif (( S[$f,cleanup] )); then
+      release_family "$f"
+    fi
+    S[$f,key]=$key S[$f,cache]=$cache S[$f,if]=$ifc S[$f,gw]=$gw
+    if [[ $f == 6 && $IPV6 == 0 ]]; then S[$f,observation]=disabled; continue; fi
+    if (( PAUSED )); then S[$f,observation]=paused; continue; fi
+    [[ -n $key ]] || { S[$f,observation]=waiting; continue }
+    (( S[$f,cleanup] || EPOCHREALTIME < S[$f,next] )) && continue
+    mode=arp
+    [[ $f == 6 ]] && mode=ns
+    S[$f,probe_start]=$EPOCHREALTIME
+    "$PROBE" "$mode" "$ifc" "$gw" "$PROBE_MS" > "$WORK/out$f" 2> "$WORK/err$f" &
+    probe_pid[$f]="$!"
+  done
+  # Publish a startup heartbeat before waiting on user-configured probe timeouts.
+  if (( TICKN == 1 )); then write_state || shutdown 1; fi
+  for f in 4 6; do
+    [[ -n $probe_pid[$f] ]] || continue
+    wait "$probe_pid[$f]"; rc=$?
+    unset "probe_pid[$f]"
+    if (( rc == 0 )); then
+      if mac=$(normmac "$(<"$WORK/out$f")"); then answer "$f" "$mac"; continue; fi
+      rc=2
+    fi
+    if (( rc == 1 )); then
+      if [[ -z ${S[$f,refused]} ]]; then begin_miss "$f"
+      else S[$f,next]=$(( EPOCHREALTIME + 30 )); S[$f,observation]=unanswered; fi
+    else
+      close_event "$f" "$EPOCHREALTIME"
+      S[$f,observation]=error
+      mac=${S[$f,want]}
+      S[$f,pin]=
+      if [[ -n $mac ]] && entry=$(neighbor "$f" "${S[$f,if]}" "${S[$f,gw]}") &&
+          [[ $entry == "static $mac" || $entry == "external $mac" ]]; then S[$f,pin]=$mac; fi
+      if [[ -n $mac && -e $LOGDIR/owned$f ]]; then reach "$f" & reach_pid[$f]="$!"; fi
+      if (( EPOCHSECONDS - S[$f,lasterr] >= 60 )); then
+        log "probe error (IPv$f, rc=$rc): $(<"$WORK/err$f")"
+        S[$f,lasterr]=$EPOCHSECONDS
       fi
     fi
-  fi
-
-  write_state
+  done
+  for f in 4 6; do
+    [[ -n $reach_pid[$f] ]] || continue
+    wait "$reach_pid[$f]"; rc=$?
+    unset "reach_pid[$f]"
+    finish_reach "$f" "$rc"
+  done
+  if (( known_dirty )) && save_known; then known_dirty=0; fi
+  write_state || { print -u2 'boilerdownd: cannot publish state'; shutdown 1 }
   (( MAXTICKS && TICKN >= MAXTICKS )) && shutdown
   remaining=$(( TICK - (EPOCHREALTIME - t_start) ))
-  (( remaining > 0 )) && sleep $remaining
+  (( remaining > 0 )) && sleep "$remaining"
 done

@@ -1,0 +1,6 @@
+#!/bin/zsh
+print -r -- "nc $*" >> "$MOCK/calls.log"
+r=($(<$MOCK/row))
+[[ $2 == -b && $3 == en0 ]] || exit 2
+[[ $1 == -4 ]] && v=$r[5] || v=$r[6]
+[[ $v == ok ]]

@@ -1,0 +1,21 @@
+#!/bin/zsh
+r=($(<$MOCK/row))
+[[ $r[2] != N ]] || exit 1
+if [[ $1 == getsummary ]]; then
+  case $r[2] in
+    C) mac=02:00:00:00:00:0c; connection=12 ;;
+    B) mac=02:00:00:00:00:0b; connection=11 ;;
+    U) mac='<redacted>'; connection=13 ;;
+    *) mac=02:00:00:00:00:0a; connection=10 ;;
+  esac
+  print "BSSID : $mac\nConnectionID : $connection"
+  exit
+fi
+[[ $r[2] != I ]] || exit 1
+[[ $2 == en0 || ( $r[2] == M && $2 == en1 ) ]] || exit 1
+case "$1 $3" in
+  'getifaddr ') [[ $r[2] == B ]] && print 192.168.1.50 || print 100.70.51.224 ;;
+  'getoption subnet_mask') [[ $r[2] == B ]] && print 255.255.255.0 || print 255.255.240.0 ;;
+  'getoption router') [[ $r[2] == B ]] && print 192.168.1.1 || print 100.70.48.1 ;;
+  *) exit 1 ;;
+esac

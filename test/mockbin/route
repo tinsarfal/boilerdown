@@ -1,0 +1,40 @@
+#!/bin/zsh
+# Only the IPv4 default lookup advances the test clock. Destination lookups and
+# the IPv6 default see the same snapshot as the parallel probes.
+if [[ "$*" == '-n get default' ]]; then
+  t=$(( $(<$MOCK/tick) + 1 ))
+  [[ ! -f $MOCK/logs/state ]] || cp "$MOCK/logs/state" "$MOCK/state.$((t-1))"
+  print "$t" > "$MOCK/tick"
+  row=$(awk -v t=$t '$1<=t{r=$0} END{print r}' "$MOCK/scenario")
+  print -r -- "$row" > "$MOCK/row"
+  r=(${=row})
+  case $r[7] in
+    P) touch "$MOCK/prefix/paused" ;;
+    R) rm -f "$MOCK/prefix/paused" ;;
+    X|F) rm -f "$MOCK/arp.pin" "$MOCK/ndp.pin" ;;
+    D) sleep 1.1 ;; # advance beyond the one-second safety interval
+    L) sleep 30 ;;  # let the ordinary refusal backoff expire
+  esac
+else
+  r=($(<$MOCK/row))
+fi
+family=4
+[[ $3 == -inet6 ]] && family=6
+dest=${argv[-1]}
+case $r[2] in
+  N) exit 1 ;;
+  I) [[ $family == 6 ]] || exit 1 ;;
+  V|M) print "    gateway: 100.96.0.1\n  interface: utun8"; exit ;;
+esac
+if [[ $family == 6 ]]; then
+  gw='fe80::5:73ff:fea0:708%en0'
+  [[ $r[2] == B ]] && gw=fe80::1%en0
+else
+  gw=100.70.48.1
+  [[ $r[2] == B ]] && gw=192.168.1.1
+fi
+if [[ $dest != default && $r[7] == T ]]; then
+  print "    gateway: 192.0.2.1\n  interface: en1"
+else
+  print "    gateway: $gw\n  interface: en0"
+fi

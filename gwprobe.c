@@ -23,6 +23,8 @@
 #include <ifaddrs.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <math.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -142,12 +144,12 @@ static uint16_t icmp6_cksum(const struct in6_addr *src, const struct in6_addr *d
                             const uint8_t *icmp, size_t len) {
     uint32_t sum = 0;
     for (int i = 0; i < 16; i += 2) {
-        sum += (src->s6_addr[i] << 8) | src->s6_addr[i + 1];
-        sum += (dst->s6_addr[i] << 8) | dst->s6_addr[i + 1];
+        sum += ((uint32_t)src->s6_addr[i] << 8) | src->s6_addr[i + 1];
+        sum += ((uint32_t)dst->s6_addr[i] << 8) | dst->s6_addr[i + 1];
     }
     sum += (uint32_t)len + 58;  // pseudo-header: upper-layer length + next header
-    for (size_t i = 0; i + 1 < len; i += 2) sum += (icmp[i] << 8) | icmp[i + 1];
-    if (len & 1) sum += icmp[len - 1] << 8;
+    for (size_t i = 0; i + 1 < len; i += 2) sum += ((uint32_t)icmp[i] << 8) | icmp[i + 1];
+    if (len & 1) sum += (uint32_t)icmp[len - 1] << 8;
     while (sum >> 16) sum = (sum & 0xffff) + (sum >> 16);
     return (uint16_t)~sum;
 }
@@ -201,12 +203,19 @@ static size_t build_ns(uint8_t *f, const struct ifinfo *ii, const struct in6_add
     return ETH_HLEN + IP6_HLEN + 32;
 }
 
+static int usable_mac(const uint8_t *mac) {
+    static const uint8_t zero[6];
+    return !(mac[0] & 1) && memcmp(mac, zero, sizeof zero) != 0;
+}
+
 static int match_arp(const uint8_t *p, uint32_t cap, const struct ifinfo *ii,
                      struct in_addr target, uint8_t mac[6]) {
     if (cap < ETH_HLEN + 28 || p[12] != 0x08 || p[13] != 0x06) return 0;
     const uint8_t *a = p + ETH_HLEN;
-    if (a[6] != 0 || a[7] != 2) return 0;
-    if (memcmp(a + 14, &target, 4) || memcmp(a + 24, &ii->ip4, 4)) return 0;
+    static const uint8_t eth_ip_reply[] = {0, 1, 8, 0, 6, 4, 0, 2};
+    if (memcmp(a, eth_ip_reply, sizeof eth_ip_reply) || !usable_mac(a + 8)) return 0;
+    if (memcmp(a + 14, &target, 4) || memcmp(a + 24, &ii->ip4, 4) ||
+        memcmp(a + 18, ii->mac, 6)) return 0;
     memcpy(mac, a + 8, 6);
     return 1;
 }
@@ -215,15 +224,28 @@ static int match_na(const uint8_t *p, uint32_t cap, const struct ifinfo *ii,
                     const struct in6_addr *target, uint8_t mac[6]) {
     if (cap < ETH_HLEN + IP6_HLEN + 24 || p[12] != 0x86 || p[13] != 0xdd) return 0;
     const uint8_t *ip = p + ETH_HLEN, *icmp = ip + IP6_HLEN;
-    if (ip[6] != 58 || icmp[0] != 136) return 0;
+    size_t len = ((size_t)ip[4] << 8) | ip[5];
+    if ((ip[0] >> 4) != 6 || ip[6] != 58 || ip[7] != 255 || icmp[0] != 136 ||
+        icmp[1] != 0 || !(icmp[4] & 0x40) || len < 24 || len > cap - ETH_HLEN - IP6_HLEN) return 0;
     if (memcmp(icmp + 8, target, 16) || memcmp(ip + 24, &ii->ll6, 16)) return 0;
-    memcpy(mac, p + 6, 6);  // fall back to the frame source
-    for (uint32_t off = ETH_HLEN + IP6_HLEN + 24; off + 8 <= cap;) {
-        uint32_t olen = p[off + 1] * 8;
-        if (olen == 0) break;
-        if (p[off] == 2 && off + olen <= cap) { memcpy(mac, p + off + 2, 6); break; }
+    struct in6_addr src;
+    memcpy(&src, ip + 8, sizeof src);
+    if (IN6_IS_ADDR_MULTICAST(target) || IN6_IS_ADDR_MULTICAST(&src) ||
+        IN6_IS_ADDR_UNSPECIFIED(&src) || icmp6_cksum(&src, &ii->ll6, icmp, len)) return 0;
+    // An Ethernet router answering our multicast solicitation supplies a TLLA.
+    const uint8_t *answer = NULL;
+    for (size_t off = 24; off < len;) {
+        if (len - off < 2) return 0;
+        size_t olen = (size_t)icmp[off + 1] * 8;
+        if (olen == 0 || olen > len - off) return 0;
+        if (icmp[off] == 2) {
+            if (olen != 8 || (answer && memcmp(answer, icmp + off + 2, 6))) return 0;
+            answer = icmp + off + 2;
+        }
         off += olen;
     }
+    if (!answer || !usable_mac(answer)) return 0;
+    memcpy(mac, answer, 6);
     return 1;
 }
 
@@ -234,8 +256,12 @@ int main(int argc, char **argv) {
     }
     int v6 = !strcmp(argv[1], "ns");
     const char *ifname = argv[2];
-    double timeout = argc == 5 ? atof(argv[4]) : 800;
-    if (timeout <= 0) fail("bad timeout");
+    double timeout = 800;
+    if (argc == 5) {
+        char *end;
+        timeout = strtod(argv[4], &end);
+        if (*end || !isfinite(timeout) || timeout <= 0) fail("bad timeout");
+    }
 
     struct ifinfo ii;
     get_ifinfo(ifname, &ii);
@@ -243,9 +269,17 @@ int main(int argc, char **argv) {
     struct in_addr t4;
     struct in6_addr t6;
     char addr[INET6_ADDRSTRLEN + IFNAMSIZ];
-    strlcpy(addr, argv[3], sizeof addr);
+    if (strlcpy(addr, argv[3], sizeof addr) >= sizeof addr) fail("address too long");
     char *pct = strchr(addr, '%');
-    if (pct) *pct = 0;  // drop "%en0" scope suffix
+    if (pct) {
+        char numeric_zone[16];
+        unsigned index = if_nametoindex(ifname);
+        snprintf(numeric_zone, sizeof numeric_zone, "%u", index);
+        if (!v6 || (strcmp(pct + 1, ifname) && (!index || strcmp(pct + 1, numeric_zone)))) {
+            fail("address scope differs from interface");
+        }
+        *pct = 0;
+    }
     if (v6) {
         if (inet_pton(AF_INET6, addr, &t6) != 1) fail("bad IPv6 address");
         if (!ii.have6) fail("interface has no IPv6 link-local address");
@@ -278,18 +312,28 @@ int main(int argc, char **argv) {
             if (errno == EINTR || errno == EAGAIN) continue;
             die("read");
         }
-        for (uint8_t *p = buf; p < buf + n;) {
-            struct bpf_hdr *h = (struct bpf_hdr *)p;
-            const uint8_t *pkt = p + h->bh_hdrlen;
+        for (size_t off = 0; off < (size_t)n;) {
+            size_t remaining = (size_t)n - off;
+            struct bpf_hdr h;
+            const size_t header = offsetof(struct bpf_hdr, bh_hdrlen) + sizeof h.bh_hdrlen;
+            if (remaining < header) break;
+            memcpy(&h, buf + off, header);
+            if (h.bh_hdrlen < header || h.bh_hdrlen > remaining ||
+                h.bh_caplen > remaining - h.bh_hdrlen) break;
+            const uint8_t *pkt = buf + off + h.bh_hdrlen;
             uint8_t mac[6];
-            int ok = v6 ? match_na(pkt, h->bh_caplen, &ii, &t6, mac)
-                        : match_arp(pkt, h->bh_caplen, &ii, t4, mac);
+            int ok = v6 ? match_na(pkt, h.bh_caplen, &ii, &t6, mac)
+                        : match_arp(pkt, h.bh_caplen, &ii, t4, mac);
             if (ok) {
                 printf("%02x:%02x:%02x:%02x:%02x:%02x\n", mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+                free(buf);
+                close(fd);
                 return 0;
             }
-            p += BPF_WORDALIGN(h->bh_hdrlen + h->bh_caplen);
+            off += BPF_WORDALIGN((size_t)h.bh_hdrlen + h.bh_caplen);
         }
     }
+    free(buf);
+    close(fd);
     return 1;
 }

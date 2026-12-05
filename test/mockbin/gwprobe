@@ -1,0 +1,15 @@
+#!/bin/zsh
+print -r -- "gwprobe $*" >> "$MOCK/calls.log"
+r=($(<$MOCK/row))
+[[ $1 == arp ]] && v=$r[3] || v=$r[4]
+case $v in
+  miss) exit 1 ;;
+  plain) print a4:2b:b0:11:22:33 ;;
+  glbp1) print 00:07:b4:00:01:01 ;;
+  glbp2) print 00:07:b4:00:01:02 ;;
+  ok|alt)
+    if [[ $r[2] == B ]]; then print a4:2b:b0:11:22:33
+    elif [[ $1 == arp ]]; then [[ $v == ok ]] && print 00:00:0c:9f:f6:a4 || print 00:00:0c:9f:f6:a5
+    else [[ $v == ok ]] && print 00:05:73:a0:07:08 || print 00:05:73:a0:07:09; fi ;;
+  *) print -u2 "gwprobe: boom"; exit 2 ;;
+esac

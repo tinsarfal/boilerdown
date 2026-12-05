@@ -1,0 +1,22 @@
+#!/bin/zsh
+print -r -- "arp $*" >> "$MOCK/calls.log"
+[[ ! -f $MOCK/row ]] || r=($(<$MOCK/row))
+case $1 in
+  -an)
+    if [[ -f $MOCK/arp.pin ]]; then
+      p=($(<$MOCK/arp.pin)); m=(${(s.:.)p[2]}); m=(${m/#0/})
+      print "? ($p[1]) at ${(j.:.)m} on ${p[3]:-en0} ifscope permanent [ethernet]"
+    fi
+    [[ ! -f $MOCK/arp.foreign ]] || cat "$MOCK/arp.foreign" ;;
+  -s)
+    [[ $4 == ifscope && $5 == en0 && $r[7] != F ]] || exit 1
+    print "$2 $3 $5" > "$MOCK/arp.pin" ;;
+  -n)
+    [[ $2 == -d && $4 == ifscope && $r[7] != K ]] || exit 1
+    [[ ! -r $MOCK/arp.pin ]] || {
+      p=($(<$MOCK/arp.pin))
+      [[ $3 == $p[1] && $5 == ${p[3]:-en0} ]] || exit 1
+      rm -f "$MOCK/arp.pin"
+    } ;;
+  *) exit 2 ;;
+esac

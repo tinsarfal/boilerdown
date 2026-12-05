@@ -1,20 +1,22 @@
-# boilerdown settings (installed as /usr/local/boilerdown/config; edit with sudo,
-# then restart: sudo launchctl kickstart -k system/local.boilerdown)
+# Installed at /usr/local/boilerdown/config. Edit as root, then restart with
+# sudo /bin/launchctl kill SIGTERM system/local.boilerdown
 
-# Only pin gateways whose MAC is a router-redundancy virtual address
-# (Cisco HSRP/GLBP, VRRP). Those never change on failover, so pinning them is
-# safe. Set to 1 to pin any gateway, e.g. a home router.
+# Set to 1 to also pin ordinary gateway MACs. The default accepts HSRP, VRRP
+# and GLBP virtual addresses.
 PIN_ANY=0
 
-# Also pin and watch the IPv6 router.
+# Also pin and watch the IPv6 router, including on IPv6-only links.
 IPV6=1
 
-# Consecutive unanswered probes (about 1 per second) that count as a silence.
+# Consecutive unanswered gateway probes needed to record a silence.
 THRESHOLD=2
 
-# If the internet is unreachable this many seconds while the gateway is silent
-# and pinned, drop the pin and let macOS resolve normally.
+# Release our pin after this many seconds without verified reachability when
+# the gateway is silent or the local probe cannot run.
 SAFETY_SECS=15
 
-# How long each probe waits for the router to answer.
+# Maximum response wait for each gateway probe, in milliseconds.
 PROBE_MS=800
+
+# Set to 1 for root-only access to the state, logs and event history.
+PRIVATE_HISTORY=0

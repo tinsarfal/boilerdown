@@ -1,0 +1,13 @@
+#!/bin/zsh
+print -r -- "ndp $*" >> "$MOCK/calls.log"
+[[ ! -f $MOCK/row ]] || r=($(<$MOCK/row))
+case $1 in
+  -rn) case $r[2] in
+         A|V|I) print "fe80::5:73ff:fea0:708%en0 if=en0, flags=OT, pref=high, expire=29m" ;;
+         B) print "fe80::1%en0 if=en0, flags=, pref=medium, expire=29m" ;;
+       esac ;;
+  -an) if [[ -f $MOCK/ndp.pin ]]; then p=($(<$MOCK/ndp.pin)); print "$p[1] $p[2] en0 permanent R"; fi ;;
+  -n) [[ $2 == -d && $r[7] != K ]] || exit 1; rm -f "$MOCK/ndp.pin" ;;
+  -s) [[ $r[7] != F ]] || exit 1; print "$2 $3" > "$MOCK/ndp.pin" ;;
+  *) exit 2 ;;
+esac

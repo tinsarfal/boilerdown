@@ -1,0 +1,2 @@
+#!/bin/zsh
+print 'lo0 en0 en1 utun8'
